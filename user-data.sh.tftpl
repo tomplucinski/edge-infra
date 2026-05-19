@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+LOG_FILE="/var/log/edge-bootstrap.log"
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+echo "[edge-bootstrap] Starting bootstrap at $(date -Is)"
+
+export DEBIAN_FRONTEND=noninteractive
+
+apt-get update -y
+apt-get install -y \
+  curl \
+  ca-certificates \
+  gnupg \
+  jq \
+  git \
+  unzip
+
+# Install k3s.
+# --write-kubeconfig-mode 644 makes kubeconfig readable for this POC.
+# --disable traefik avoids installing default ingress because we'll test GitOps-managed ingress/gateway later.
+curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="server --write-kubeconfig-mode 644 --disable traefik" sh -
+
+# Wait for k3s to become ready.
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+until kubectl get nodes; do
+  echo "[edge-bootstrap] Waiting for k3s..."
+  sleep 5
+done
+
+kubectl get nodes -o wide
+
+# Install Argo CD.
+kubectl create namespace argocd --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+
+# Wait for core Argo CD deployments.
+kubectl -n argocd rollout status deployment/argocd-server --timeout=300s
+kubectl -n argocd rollout status deployment/argocd-repo-server --timeout=300s
+kubectl -n argocd rollout status deployment/argocd-application-controller --timeout=300s
+
+# Expose Argo CD via NodePort for POC access.
+# In real edge deployments, expose this via VPN, private network, port-forward, or not at all.
+kubectl -n argocd patch svc argocd-server \
+  -p '{"spec":{"type":"NodePort","ports":[{"name":"http","port":80,"protocol":"TCP","targetPort":8080,"nodePort":30080},{"name":"https","port":443,"protocol":"TCP","targetPort":8080}]}}'
+
+# Optionally create a root Argo CD Application if a repo URL was provided.
+if [ -n "${gitops_repo_url}" ]; then
+  cat <<EOF | kubectl apply -f -
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: edge-site-001
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: "${gitops_repo_url}"
+    targetRevision: "${gitops_target_revision}"
+    path: "${gitops_repo_path}"
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: default
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+EOF
+else
+  echo "[edge-bootstrap] No gitops_repo_url provided. Skipping root Argo CD Application."
+fi
+
+echo "[edge-bootstrap] Bootstrap complete at $(date -Is)"
